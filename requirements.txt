@@ -1,0 +1,21 @@
+# Telegram Bot
+python-telegram-bot==21.11
+
+# Web3 для Polygon
+web3==7.14.0
+eth-account==0.13.4
+
+# Polymarket CLOB клиент (последняя версия)
+py-clob-client==0.34.6
+
+# Telethon для юзер-бота
+telethon==1.37.0
+
+# HTTP
+httpx==0.28.1
+requests==2.32.3
+
+# Utilities
+python-dotenv==1.0.1
+eip712-structs
+safe-pysha3
