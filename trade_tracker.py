@@ -2,29 +2,25 @@
 # -*- coding: utf-8 -*-
 
 """
-trade_tracker.py — POLY-LOX v4.5 (FIXED)
+trade_tracker.py — POLY-LOX v4.8 (NO SELL)
 
-ИСПРАВЛЕНИЯ:
-  ✅ BUG 1: PnL не вычитался при проигрышах
-             Было: pnl = -round(amount, 2) — правильное значение,
-             НО format_stats суммировал t["pnl"] а проигрыши хранились
-             как None у части сделок. Теперь всегда float.
-  ✅ BUG 2: total_pnl в get_stats(): float(t.get("pnl") or 0)
-             При pnl=-2.60 выражение `or 0` возвращало 0 (falsy!)
-             Исправлено: явная проверка `if t.get("pnl") is not None`
-  ✅ BUG 3: FOKHelper не был привязан к трекеру автоматически
-             Теперь set_fok_helper вызывается из main.py явно
-  ✅ BUG 4: _delayed_sell не повторял попытку при неудаче
-             Добавлены 3 попытки с интервалом 30с
-  ✅ BUG 5: SELL логировал успех даже при ошибке (orderID был пустым)
-             Теперь проверяем что order_id непустой
+ИЗМЕНЕНИЯ v4.8:
+  ✅ Убран автоматический SELL GTC @ 0.99
+  ✅ Убраны константы SELL_DELAY_SEC, SELL_RETRY_COUNT, SELL_RETRY_DELAY
+  ✅ Удалён метод _delayed_sell
+  ✅ Убран запуск треда DelayedSell в add_trade
+  ✅ set_fok_helper оставлен как заглушка для совместимости
+  ✅ Уведомления обновлены — теперь сообщают о ручном клейме
+  ✅ Статистика (_fmt_recent) убрана иконка sell
+  ✅ Все остальные исправления v4.7 сохранены:
+     - BUG: total_pnl — `or 0` для отрицательных чисел
+     - BUG: PnL при проигрышах
 """
 
 import logging
 import json
 import os
 import threading
-import time
 import asyncio
 import requests
 from datetime import datetime, timezone, timedelta
@@ -33,10 +29,7 @@ from web3 import Web3
 
 logger = logging.getLogger(__name__)
 
-TRADES_FILE       = "trades.json"
-SELL_DELAY_SEC    = 45    # задержка перед первой попыткой SELL
-SELL_RETRY_COUNT  = 3     # количество попыток выставить SELL
-SELL_RETRY_DELAY  = 30    # секунд между попытками
+TRADES_FILE = "trades.json"
 
 RPC_FALLBACKS = [
     "https://polygon.llamarpc.com",
@@ -57,7 +50,7 @@ def _parse_dt(s: str) -> datetime:
 
 
 def _fmt_bal(usdc: float) -> str:
-    return f"${usdc:.2f}" if usdc >= 0 else "⚠️ RPC error"
+    return f"${usdc:.2f}" if usdc >= 0 else "RPC error"
 
 
 class TradeTracker:
@@ -66,7 +59,6 @@ class TradeTracker:
         self.trader    = trader
         self.bot_token = bot_token
         self.chat_id   = str(chat_id).strip() if chat_id else ""
-        self._fok_helper = None
 
         self.session = requests.Session()
         if tor_proxy:
@@ -91,9 +83,8 @@ class TradeTracker:
         logger.info(f"✅ TradeTracker: {len(self.trades)} сделок")
 
     def set_fok_helper(self, helper):
-        """Устанавливает FOKHelper для отложенного SELL."""
-        self._fok_helper = helper
-        logger.info("✅ TradeTracker: FOKHelper установлен")
+        """Заглушка для совместимости — SELL отключён."""
+        pass
 
     # ── Файл ──────────────────────────────────────────────────────────────────
 
@@ -127,7 +118,7 @@ class TradeTracker:
         order_id: str,
         condition_id: str,
         token_id: str,
-        sell_order_id: str = "",
+        sell_order_id: str = "",  # оставлен для совместимости, не используется
         order_type: str = "fok",
     ) -> dict:
         for t in self.trades:
@@ -146,120 +137,37 @@ class TradeTracker:
             "size":          round(float(size), 6),
             "condition_id":  condition_id,
             "token_id":      token_id,
-            "sell_order_id": sell_order_id or "",
+            "sell_order_id": "",  # всегда пусто — SELL отключён
             "order_type":    order_type,
             "status":        "open",
             "pnl":           None,
             "opened_at":     now,
             "closed_at":     None,
-            "sell_placed_at": None,
-            "sell_attempts": 0,
         }
         self.trades.append(trade)
         self._save()
 
         usdc_after = self.trader.get_usdc_balance()
         arrow      = "▲" if direction.upper() == "UP" else "▼"
+        bal_str    = _fmt_bal(usdc_after)
 
         logger.info(
             f"💾 Сделка [{order_type.upper()}]: {asset.upper()} {direction.upper()} "
-            f"{size:.4f}sh × ${price:.4f} = ${amount:.4f}"
+            f"{size:.4f}sh x ${price:.4f} = ${amount:.4f}"
         )
 
         self.notify(
             f"📥 *Сделка открыта*\n\n"
             f"📊 `{asset.upper()}` {arrow}\n"
             f"💵 Потрачено: `${amount:.2f}`\n"
-            f"📐 Shares: `{size:.4f}` × `${price:.4f}`\n"
-            f"🏦 Баланс: `{_fmt_bal(usdc_after)}`\n"
-            f"⏳ SELL выставится через {SELL_DELAY_SEC}с…"
+            f"📐 Shares: `{size:.4f}` по цене `${price:.4f}`\n"
+            f"🏦 Баланс: `{bal_str}`\n"
+            f"⚠️ Клейм вручную на polymarket.com"
         )
-
-        # Отложенный SELL в фоновом потоке
-        threading.Thread(
-            target=self._delayed_sell,
-            args=(trade,),
-            daemon=True,
-            name=f"DelayedSell-{order_id[:8]}",
-        ).start()
 
         return trade
 
-    # ── Отложенный SELL с retry ───────────────────────────────────────────────
-
-    def _delayed_sell(self, trade: dict):
-        """
-        Ждёт SELL_DELAY_SEC, затем пытается выставить SELL @ 0.99.
-        До SELL_RETRY_COUNT попыток с интервалом SELL_RETRY_DELAY.
-        """
-        time.sleep(SELL_DELAY_SEC)
-
-        if trade.get("sell_order_id"):
-            logger.info(f"⏭️  DelayedSell: SELL уже выставлен для {trade['id'][:16]}")
-            return
-        if trade.get("status") != "open":
-            logger.info(f"⏭️  DelayedSell: сделка уже закрыта {trade['id'][:16]}")
-            return
-
-        if not self._fok_helper:
-            logger.warning("⚠️  DelayedSell: FOKHelper не установлен — невозможно выставить SELL")
-            self.notify(
-                f"⚠️ *SELL не выставлен* — нет FOKHelper\n\n"
-                f"📊 `{trade['asset']}` {'▲' if trade['direction']=='UP' else '▼'}\n"
-                f"Клейм вручную на polymarket\\.com"
-            )
-            return
-
-        token_id  = trade.get("token_id", "")
-        shares    = float(trade.get("size", 0))
-        tick_size = 0.01
-
-        if not token_id or shares <= 0:
-            logger.warning(f"⚠️  DelayedSell: нет token_id или shares=0")
-            return
-
-        for attempt in range(1, SELL_RETRY_COUNT + 1):
-            # Проверяем, не закрылась ли сделка пока ждали
-            if trade.get("status") != "open" or trade.get("sell_order_id"):
-                return
-
-            logger.info(
-                f"⏰ DelayedSell попытка {attempt}/{SELL_RETRY_COUNT}: "
-                f"{trade['asset']} {trade['direction']} {shares:.4f}sh @ $0.99"
-            )
-
-            sell_id = self._fok_helper.place_sell_for_trade(token_id, shares, tick_size)
-
-            trade["sell_attempts"] = attempt
-
-            # BUG FIX: проверяем что sell_id непустой (раньше "" считался успехом)
-            if sell_id and str(sell_id).strip():
-                trade["sell_order_id"]  = str(sell_id)
-                trade["sell_placed_at"] = datetime.now(timezone.utc).isoformat()
-                self._save()
-                logger.info(f"✅ DelayedSell: SELL выставлен id={str(sell_id)[:20]}")
-                self.notify(
-                    f"✅ *SELL выставлен*\n\n"
-                    f"📊 `{trade['asset']}` {'▲' if trade['direction']=='UP' else '▼'}\n"
-                    f"🎯 Лимит @ `$0.99` | `{shares:.4f}sh`\n"
-                    f"💰 При выигрыше исполнится автоматически"
-                )
-                return
-            else:
-                logger.warning(f"⚠️  DelayedSell попытка {attempt}: SELL не удалось выставить")
-                if attempt < SELL_RETRY_COUNT:
-                    time.sleep(SELL_RETRY_DELAY)
-
-        # Все попытки исчерпаны
-        self._save()
-        logger.error(f"❌ DelayedSell: все {SELL_RETRY_COUNT} попытки неудачны")
-        self.notify(
-            f"⚠️ *SELL не выставлен* (все попытки)\n\n"
-            f"📊 `{trade['asset']}` {'▲' if trade['direction']=='UP' else '▼'}\n"
-            f"Shares: `{shares:.4f}` | Клейм вручную на polymarket\\.com"
-        )
-
-    # ── Мониторинг ────────────────────────────────────────────────────────────
+    # ── Мониторинг открытых сделок ────────────────────────────────────────────
 
     async def check_open_trades(self):
         open_trades = [t for t in self.trades if t["status"] == "open"]
@@ -312,48 +220,43 @@ class TradeTracker:
         price     = float(trade.get("price", 0))
         amount    = float(trade.get("amount", 0))
         now_iso   = datetime.now(timezone.utc).isoformat()
-        has_sell  = bool(trade.get("sell_order_id"))
         arrow     = "▲" if direction == "UP" else "▼"
 
         if won:
             pnl = round(max(0.0, size * (1.0 - price)), 4)
             trade["status"]    = "won"
-            trade["pnl"]       = pnl          # всегда float, > 0
+            trade["pnl"]       = pnl
             trade["closed_at"] = now_iso
             self._save()
 
             usdc_after = self.trader.get_usdc_balance()
+            bal_str    = _fmt_bal(usdc_after)
             logger.info(f"🏆 WON: {trade['asset']} {direction} +${pnl:.4f}")
 
-            claim_msg = (
-                "✅ SELL ордер исполнится автоматически"
-                if has_sell
-                else "⚠️ Заклеймить вручную на polymarket.com!"
-            )
             self.notify(
                 f"🏆 *ВЫИГРЫШ!*\n\n"
                 f"📊 `{trade['asset']}` {arrow}\n"
                 f"💵 Потрачено: `${amount:.2f}`\n"
                 f"💰 Прибыль: `+${pnl:.2f}`\n"
-                f"🏦 Баланс: `{_fmt_bal(usdc_after)}`\n\n"
-                f"{claim_msg}"
+                f"🏦 Баланс: `{bal_str}`\n\n"
+                f"⚠️ Заклеймить вручную на polymarket.com"
             )
         else:
-            # BUG FIX: pnl = -amount (отрицательное число как float, не None)
             pnl = -round(float(amount), 4)
             trade["status"]    = "lost"
-            trade["pnl"]       = pnl          # всегда float, < 0
+            trade["pnl"]       = pnl
             trade["closed_at"] = now_iso
             self._save()
 
             usdc_after = self.trader.get_usdc_balance()
+            bal_str    = _fmt_bal(usdc_after)
             logger.info(f"❌ LOST: {trade['asset']} {direction} ${pnl:.4f}")
             self.notify(
                 f"❌ *Проигрыш*\n\n"
                 f"📊 `{trade['asset']}` {arrow}\n"
                 f"💵 Потрачено: `${amount:.2f}`\n"
                 f"📉 PnL: `-${amount:.2f}`\n"
-                f"🏦 Баланс: `{_fmt_bal(usdc_after)}`"
+                f"🏦 Баланс: `{bal_str}`"
             )
 
     # ── Статистика ────────────────────────────────────────────────────────────
@@ -369,8 +272,6 @@ class TradeTracker:
         wins     = [t for t in closed if t["status"] == "won"]
         losses   = [t for t in closed if t["status"] == "lost"]
 
-        # BUG FIX: `or 0` возвращал 0 для pnl=-2.60 (отрицательное число falsy!)
-        # Исправлено: явная проверка is not None
         total_pnl = round(
             sum(float(t["pnl"]) for t in closed if t.get("pnl") is not None),
             4
@@ -394,11 +295,16 @@ class TradeTracker:
         }
 
     def format_stats(self) -> str:
+        """
+        Возвращает строку в формате Markdown v1.
+        ВАЖНО: parse_mode="Markdown" (v1) — не v2!
+        """
         s_all = self.get_stats()
         s_24  = self.get_stats(hours=24)
         s_12  = self.get_stats(hours=12)
         s_6   = self.get_stats(hours=6)
         usdc  = self.trader.get_usdc_balance()
+        bal_str = _fmt_bal(usdc)
 
         def pnl_s(s):
             p = s["total_pnl"]
@@ -407,10 +313,10 @@ class TradeTracker:
             return "`$0.00`"
 
         def wr_s(s):
-            if not s["closed"]: return "➖ нет данных"
+            if not s["closed"]: return "нет данных"
             wr = s["win_rate"]
             em = "🟢" if wr >= 60 else ("🟡" if wr >= 40 else "🔴")
-            return f"{em} {wr:.0f}%  ({s['wins']}W/{s['losses']}L)"
+            return f"{em} {wr:.0f}% — {s['wins']}W / {s['losses']}L"
 
         def roi_s(s):
             r = s["roi_pct"]
@@ -418,25 +324,25 @@ class TradeTracker:
 
         lines = [
             "📊 *СТАТИСТИКА POLY-LOX*\n",
-            f"💰 *Баланс:* `{_fmt_bal(usdc)}`",
+            f"💰 *Баланс:* `{bal_str}`",
         ]
         if s_all["open_amount"] > 0:
             lines.append(
-                f"🟡 *В игре:* `${s_all['open_amount']:.2f}` ({s_all['open']} сделок)"
+                f"🟡 *В игре:* `${s_all['open_amount']:.2f}` — {s_all['open']} сделок"
             )
 
         lines += [
             "",
             "*Всё время:*",
-            f"  Сделок: `{s_all['total']}` (🟡{s_all['open']} / ✅{s_all['wins']} / ❌{s_all['losses']})",
+            f"  Сделок: `{s_all['total']}` — 🟡{s_all['open']} / ✅{s_all['wins']} / ❌{s_all['losses']}",
             f"  WR: {wr_s(s_all)}",
-            f"  PnL: {pnl_s(s_all)}  |  Вложено: `${s_all['total_invested']:.2f}`  |  ROI: `{roi_s(s_all)}`",
+            f"  PnL: {pnl_s(s_all)}  Вложено: `${s_all['total_invested']:.2f}`  ROI: `{roi_s(s_all)}`",
         ]
 
         for label, s in [("24ч", s_24), ("12ч", s_12), ("6ч", s_6)]:
             if s["total"] > 0:
                 lines.append(
-                    f"\n*{label}:* `{s['total']}` сделок  |  {wr_s(s)}  |  {pnl_s(s)}"
+                    f"\n*{label}:* `{s['total']}` сделок — {wr_s(s)} — {pnl_s(s)}"
                 )
 
         lines += ["", "*Последние 5:*", self._fmt_recent(5)]
@@ -453,15 +359,13 @@ class TradeTracker:
             amount = float(t.get("amount", 0))
             price  = float(t.get("price", 0))
             asset  = t["asset"]
-            sell   = "✅" if t.get("sell_order_id") else "⏳"
 
             if s == "open":
-                st = f"🟡 OPEN {sell}  `{asset}` {arrow}  @ `${price:.4f}`"
+                st = f"🟡 OPEN  `{asset}` {arrow}  @ `${price:.4f}`"
             elif s == "won":
                 pnl = float(t.get("pnl") or 0)
                 st  = f"✅ `+${pnl:.2f}`  `{asset}` {arrow}  @ `${price:.4f}`"
             else:
-                # BUG FIX: показываем реальный pnl (отрицательный)
                 pnl = float(t["pnl"]) if t.get("pnl") is not None else -amount
                 st  = f"❌ `${pnl:.2f}`  `{asset}` {arrow}  @ `${price:.4f}`"
             lines.append(st)
@@ -470,6 +374,9 @@ class TradeTracker:
     # ── Уведомления ───────────────────────────────────────────────────────────
 
     def notify(self, text: str):
+        """
+        Отправляет сообщение в Telegram с parse_mode=Markdown (v1).
+        """
         if not self.chat_id or not self.bot_token:
             return
         threading.Thread(target=self._send, args=(text,), daemon=True).start()
@@ -478,11 +385,15 @@ class TradeTracker:
         try:
             r = requests.post(
                 f"https://api.telegram.org/bot{self.bot_token}/sendMessage",
-                json={"chat_id": self.chat_id, "text": text, "parse_mode": "Markdown"},
+                json={
+                    "chat_id":    self.chat_id,
+                    "text":       text,
+                    "parse_mode": "Markdown",
+                },
                 timeout=10,
             )
             if r.status_code != 200:
-                logger.warning(f"⚠️  Telegram {r.status_code}: {r.text[:100]}")
+                logger.warning(f"⚠️  Telegram {r.status_code}: {r.text[:200]}")
         except Exception as e:
             logger.error(f"❌ notify: {e}")
 

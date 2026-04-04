@@ -2,17 +2,15 @@
 # -*- coding: utf-8 -*-
 
 """
-bot_handlers.py — POLY-LOX v4.2
+bot_handlers.py — POLY-LOX v4.3 (NO SELL)
 
-ИСПРАВЛЕНИЯ:
-  ✅ BUG 1 (CRITICAL): docs_command — символ '>' экранирован как '\\>' в MarkdownV2
-  ✅ BUG 2 (MEDIUM):   pnl_command + callback "pnl" — parse_mode явно "Markdown" (v1)
-                        format_stats() использует Markdown v1 (*bold*, _italic_)
-                        Оба места согласованы и прокомментированы
-  ✅ BUG 3 (LOW):      esc() — убран дублирующий `import re` внутри функции
-  - Только режим AMOUNT (сумма в USDC)
-  - amount = stake_amount всегда (тратим ровно ставку)
-  - После покупки — лимитный SELL @ 0.99 (авто-клейм)
+ИЗМЕНЕНИЯ v4.3:
+  ✅ Убрана секция АВТО-КЛЕЙМ из docs_command
+  ✅ Убрана строка про авто-клейм из help_command
+  ✅ Все остальные исправления v4.2 сохранены:
+     - BUG 1: '>' экранирован в MarkdownV2
+     - BUG 2: pnl parse_mode="Markdown" (v1)
+     - BUG 3: esc() без дублирующего import re
 """
 
 import logging
@@ -29,7 +27,6 @@ logger = logging.getLogger(__name__)
 
 def esc(text: str) -> str:
     """Экранирует все спецсимволы MarkdownV2, включая '=' и '>'."""
-    # BUG 3 FIX: убран дублирующий `import re` — модуль уже импортирован выше
     return re.sub(r'([_*\[\]()~`>#+\-=|{}.!\\<>])', r'\\\1', str(text))
 
 
@@ -172,7 +169,6 @@ def _price_keyboard(current: float) -> InlineKeyboardMarkup:
 
 
 def _stake_keyboard(current: float) -> InlineKeyboardMarkup:
-    """Клавиатура выбора суммы ставки в USDC."""
     presets = [1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0]
 
     def _btn(v: float):
@@ -324,9 +320,8 @@ async def pnl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = tracker.format_stats()
         now  = datetime.utcnow().strftime('%H:%M:%S')
         text += f"\n\n⏰ `{now} UTC`"
-        # BUG 2 FIX: parse_mode="Markdown" (v1) — намеренно.
+        # parse_mode="Markdown" (v1) — намеренно.
         # format_stats() генерирует Markdown v1 (*bold*, _italic_, `code`).
-        # Использование MarkdownV2 здесь сломает отображение статистики.
         await update.message.reply_text(
             text,
             parse_mode="Markdown",
@@ -358,7 +353,7 @@ async def stop_trading(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(text, parse_mode="MarkdownV2", reply_markup=kb)
     if tracker:
-        tracker.notify("🛑 *Торговля остановлена вручную*")
+        tracker.notify("🛑 Торговля остановлена вручную")
 
 
 @require_access
@@ -376,7 +371,7 @@ async def resume_trading(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(text, parse_mode="MarkdownV2", reply_markup=kb)
     if tracker:
-        tracker.notify("▶️ *Торговля возобновлена*")
+        tracker.notify("▶️ Торговля возобновлена")
 
 
 # ── /balance ──────────────────────────────────────────────────────────────────
@@ -637,9 +632,6 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @require_access
 async def docs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # BUG 1 FIX: был голый символ '>' в строке с setprice — Telegram BadRequest.
-    # MarkdownV2 требует экранировать '>' как '\>'.
-    # Исправлено: '\\>' в строке Python = '\>' в отправляемом тексте.
     text = (
         "📖 *ДОКУМЕНТАЦИЯ POLY\\-LOX*\n\n"
         "━━━━━━━━━━━━━━━━\n"
@@ -668,13 +660,13 @@ async def docs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "━━━━━━━━━━━━━━━━\n"
         "Бот входит только если цена *ниже* лимита\\.\n"
         "По умолчанию: `$0\\.99` \\(практически без фильтра\\)\n"
-        "  `/setprice 0.70` \\> не входим если цена \\> `$0\\.70`\n\n"  # ← ИСПРАВЛЕНО
+        "  `/setprice 0.70` \\> не входим если цена \\> `$0\\.70`\n\n"
         "━━━━━━━━━━━━━━━━\n"
-        "*✅ АВТО\\-КЛЕЙМ*\n"
+        "*💰 КЛЕЙМ ВЫИГРЫША*\n"
         "━━━━━━━━━━━━━━━━\n"
-        "После каждой покупки бот автоматически\n"
-        "выставляет лимитный SELL ордер @ `$0\\.99`\\.\n"
-        "При выигрыше — ордер исполняется сам\\!"
+        "При выигрыше — зайди на *polymarket\\.com*\n"
+        "и заклеймируй позицию вручную\\.\n"
+        "Бот уведомит тебя о результате автоматически\\."
     )
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("⬅️ Назад", callback_data="main_menu")],
@@ -713,8 +705,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "*Кошелёк:*\n"
         "• /approve — ✅ апрув USDC\n"
         "• /allowance — 🔍 проверить лимит\n\n"
-        "✅ *Авто\\-клейм*: после покупки бот\n"
-        "ставит SELL @ `$0\\.99` автоматически"
+        "💰 *Клейм вручную* на polymarket\\.com при выигрыше"
     )
     await update.message.reply_text(
         text, parse_mode="MarkdownV2",
@@ -757,8 +748,7 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             raw  = tracker.format_stats()
             now  = datetime.utcnow().strftime("%H:%M:%S")
             text = raw + f"\n\n⏰ `{now} UTC`"
-            # BUG 2 FIX: parse_mode="Markdown" (v1) — намеренно.
-            # format_stats() генерирует Markdown v1 (*bold*, _italic_, `code`).
+            # parse_mode="Markdown" (v1) — намеренно.
             await _safe_edit(
                 query, text,
                 parse_mode="Markdown",

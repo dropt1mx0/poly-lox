@@ -2,13 +2,12 @@
 # -*- coding: utf-8 -*-
 
 """
-main.py — POLY-LOX v4.1 (FIXED)
+main.py — POLY-LOX v4.2 (NO SELL)
 
-ИСПРАВЛЕНИЯ:
-  ✅ BUG: FOKHelper не передавался в TradeTracker
-           Теперь tracker.set_fok_helper(fok_helper) вызывается явно
-           после инициализации обоих объектов.
-           Без этого _delayed_sell не мог выставить SELL ордер.
+ИЗМЕНЕНИЯ v4.2:
+  ✅ Убрано упоминание авто-клейма SELL @ 0.99 из вывода при старте
+  ✅ tracker.set_fok_helper() вызывается (заглушка, не ломает)
+  ✅ Все остальные исправления v4.1 сохранены
 """
 
 import logging
@@ -146,12 +145,13 @@ async def _setup_commands(app: Application):
 
 def main():
     print("\n" + "=" * 70)
-    print("  POLY-LOX TRADING BOT v4.1 (FIXED)")
+    print("  POLY-LOX TRADING BOT v4.2 (NO SELL)")
     print("=" * 70)
     print(f"  PROXY:  {FUNDER_ADDRESS}")
     print(f"  RPC:    {POLYGON_RPC[:60]}…")
     print(f"  Ставка: ${DEFAULT_STAKE:.2f}  |  Shares = ставка ÷ цена (дробные)")
     print(f"  Tor:    {TOR_PROXY}")
+    print(f"  Клейм: вручную на polymarket.com")
     print("=" * 70 + "\n")
 
     # 1. Tor патч
@@ -183,7 +183,7 @@ def main():
     set_signal_trader(trader)
     set_signal_stake(DEFAULT_STAKE)
 
-    # 4. FOKHelper — создаём ОДИН раз, передаём везде
+    # 4. FOKHelper
     fok_helper = FOKHelper(trader)
 
     # 5. Трекер
@@ -194,8 +194,7 @@ def main():
         tor_proxy = TOR_PROXY,
     )
 
-    # ── КЛЮЧЕВОЕ ИСПРАВЛЕНИЕ: передаём fok_helper в трекер ──────────────────
-    # Без этого _delayed_sell не мог выставить SELL ордер
+    # set_fok_helper — заглушка, но вызываем для совместимости
     tracker.set_fok_helper(fok_helper)
 
     from signal_processor import set_tracker
@@ -253,9 +252,9 @@ def main():
     loop.run_until_complete(_setup_commands(app))
 
     print("\n" + "=" * 70)
-    print("✅ POLY-LOX v4.1 ЗАПУЩЕН — ожидаю сигналы…")
+    print("✅ POLY-LOX v4.2 ЗАПУЩЕН — ожидаю сигналы…")
     print("   Shares = ставка ÷ цена (дробные)")
-    print("   Авто-клейм: SELL @ $0.99 через 45с после покупки")
+    print("   Клейм вручную на polymarket.com при выигрыше")
     print("=" * 70 + "\n")
 
     try:

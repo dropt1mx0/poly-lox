@@ -2,12 +2,15 @@
 # -*- coding: utf-8 -*-
 
 """
-signal_processor.py — POLY-LOX v4.1
+signal_processor.py — POLY-LOX v4.3 (NO SELL)
 
-Только FOK×5.
-Shares дробные: size = stake / market_price (без floor!)
-amount = stake_amount всегда (тратим ровно ставку).
-После покупки — лимитный SELL @ 0.99 (авто-клейм).
+ИЗМЕНЕНИЯ v4.3:
+  ✅ Убраны sell_order_id из переменных и kwargs
+  ✅ Убрано упоминание SELL из логов
+  ✅ Уведомления обновлены — теперь про ручной клейм
+  ✅ Все остальные исправления v4.2 сохранены:
+     - notify() — plain text без Markdown-символов
+     - Фильтр цены, retry логика и прочее
 """
 
 import logging
@@ -28,7 +31,7 @@ trader                   = None
 asyncio_loop             = None
 signal_processor_running = True
 trading_enabled          = True
-stake_amount             = 2.5   # USDC — тратим ровно эту сумму на сделку
+stake_amount             = 2.5
 tracker                  = None
 fok_helper               = None
 
@@ -45,9 +48,9 @@ try:
     from config import MAX_FOK_PRICE as _cfg_max
     max_entry_price: float = float(_cfg_max)
 except Exception:
-    max_entry_price: float = 0.99   # по умолчанию нет ограничения
+    max_entry_price: float = 0.99
 
-logger.info(f"🔒 Фильтр цены: ≤ ${max_entry_price:.2f}")
+logger.info(f"🔒 Фильтр цены: <= ${max_entry_price:.2f}")
 
 
 # ── Сеттеры ───────────────────────────────────────────────────────────────────
@@ -55,7 +58,7 @@ logger.info(f"🔒 Фильтр цены: ≤ ${max_entry_price:.2f}")
 def set_max_price(price: float):
     global max_entry_price
     max_entry_price = float(price)
-    logger.info(f"🔒 Фильтр цены обновлён: ≤ ${max_entry_price:.2f}")
+    logger.info(f"🔒 Фильтр цены обновлён: <= ${max_entry_price:.2f}")
 
 
 def get_max_price() -> float:
@@ -114,32 +117,16 @@ def get_status() -> dict:
     }
 
 
-# ── Расчёт shares (ДРОБНЫЕ) ───────────────────────────────────────────────────
+# ── Расчёт shares ─────────────────────────────────────────────────────────────
 
 def calculate_shares_info(price: float) -> dict:
-    """
-    Дробные shares из ставки и цены.
-
-    size   = stake_amount / price   (дробное, без floor!)
-    amount = stake_amount           (тратим ровно ставку)
-
-    Пример: stake=$1.00, price=$0.70
-      size   = 1.00/0.70 = 1.4286 shares
-      amount = $1.00
-
-    Пример: stake=$10.00, price=$0.30
-      size   = 10.00/0.30 = 33.3333 shares
-      amount = $10.00
-    """
     if price <= 0:
         price = 0.01
-
     size   = round(stake_amount / price, 6)
     amount = round(stake_amount, 4)
-
     return {
-        "shares": size,    # float, дробные
-        "amount": amount,  # = stake_amount всегда
+        "shares": size,
+        "amount": amount,
     }
 
 
@@ -291,7 +278,6 @@ async def _process_signal(text: str, received_at: str) -> Optional[bool]:
         logger.info(f"⏭️  Уже торговали: {market_key}")
         return False
 
-    # Поиск маркета
     eid, market_info = await _find_market(asset, event_id)
     if not eid or not market_info:
         logger.warning(f"⚠️  Нет активного маркета для {asset.upper()}")
@@ -306,55 +292,51 @@ async def _process_signal(text: str, received_at: str) -> Optional[bool]:
 
     real_price = max(0.01, min(0.97, real_price))
 
-    # Фильтр цены
     if real_price > max_entry_price:
         logger.info(
             f"🚫 Пропуск — цена ${real_price:.4f} > лимита ${max_entry_price:.2f}"
         )
         if tracker:
             tracker.notify(
-                f"🚫 *Пропуск* (цена)\n"
-                f"`{asset.upper()}` {direction.upper()}\n"
-                f"Цена: `${real_price:.4f}` > лимита `${max_entry_price:.2f}`"
+                f"🚫 Пропуск по цене\n"
+                f"{asset.upper()} {direction.upper()}\n"
+                f"Цена: ${real_price:.4f} > лимита ${max_entry_price:.2f}"
             )
         return False
 
-    # Расчёт shares (ДРОБНЫЕ)
-    # amount = stake_amount всегда; size = stake / price
     calc         = calculate_shares_info(real_price)
-    order_amount = calc["amount"]   # = stake_amount
-    shares_count = calc["shares"]   # дробное
+    order_amount = calc["amount"]
+    shares_count = calc["shares"]
 
     logger.info(
         f"📐 Расчёт: ${stake_amount:.4f} / ${real_price:.4f} = "
-        f"{shares_count:.4f} shares (дробные)"
+        f"{shares_count:.4f} shares"
     )
 
     if order_amount < MIN_AMOUNT_USD:
         logger.error(f"❌ Ставка ${order_amount:.4f} < минимума ${MIN_AMOUNT_USD}")
         if tracker:
             tracker.notify(
-                f"❌ *Ставка ниже минимума*\n"
-                f"Текущая ставка: `${order_amount:.4f}` < `${MIN_AMOUNT_USD}`\n"
+                f"❌ Ставка ниже минимума\n"
+                f"Текущая: ${order_amount:.4f} — минимум: ${MIN_AMOUNT_USD}\n"
                 f"Увеличь ставку командой /stake"
             )
         return False
 
-    # Проверка баланса
     usdc = trader.get_usdc_balance()
     if usdc >= 0 and usdc < order_amount:
         logger.error(f"❌ Мало USDC: ${usdc:.2f} < ${order_amount:.4f}")
         if tracker:
             tracker.notify(
-                f"⚠️ *Мало USDC*\n`${usdc:.2f}` < `${order_amount:.4f}`"
+                f"⚠️ Мало USDC\n"
+                f"Баланс: ${usdc:.2f} — нужно: ${order_amount:.4f}"
             )
         return False
 
-    # Проверка газа
     if not trader.check_gas():
         logger.error("❌ Мало MATIC для газа")
         if tracker:
-            tracker.notify("⚠️ *Мало MATIC для газа!*")
+            tracker.notify("⚠️ Мало MATIC для газа!")
         return False
 
     logger.info(
@@ -362,7 +344,6 @@ async def _process_signal(text: str, received_at: str) -> Optional[bool]:
         f"{shares_count:.4f}sh @ ~${real_price:.4f} = ${order_amount:.4f}"
     )
 
-    # Размещаем FOK ордер
     try:
         order_result = fok_helper.buy_guaranteed(
             event_id     = eid,
@@ -375,7 +356,10 @@ async def _process_signal(text: str, received_at: str) -> Optional[bool]:
     except Exception as e:
         logger.error(f"❌ buy_guaranteed исключение: {e}", exc_info=True)
         if tracker:
-            tracker.notify(f"❌ *Исключение при ордере*\n`{str(e)[:200]}`")
+            err_clean = str(e)[:200]
+            tracker.notify(
+                f"❌ Исключение при ордере\n{err_clean}"
+            )
         return None
 
     if not order_result:
@@ -388,11 +372,11 @@ async def _process_signal(text: str, received_at: str) -> Optional[bool]:
 
         if tracker:
             tracker.notify(
-                f"⚠️ *FOK не исполнен*\n\n"
-                f"📊 `{asset.upper()}` {direction.upper()}\n"
-                f"💵 Цена: `${real_price:.4f}`\n"
-                f"💰 Ставка: `${stake_amount:.2f}` → {shares_count:.4f}sh\n"
-                f"❌ Причина: `{err[:100]}`"
+                f"⚠️ FOK не исполнен\n\n"
+                f"{asset.upper()} {direction.upper()}\n"
+                f"Цена: ${real_price:.4f}\n"
+                f"Ставка: ${stake_amount:.2f} — {shares_count:.4f}sh\n"
+                f"Причина: {err[:150]}"
             )
         return False
 
@@ -405,12 +389,10 @@ async def _process_signal(text: str, received_at: str) -> Optional[bool]:
     ea  = order_result.executed_amount
     es  = order_result.executed_shares
     oid = order_result.order_id
-    sid = order_result.sell_order_id
 
     logger.info(
         f"✅ FOK: {es:.4f} shares @ ${ep:.4f} = ${ea:.4f}  "
-        f"buy={str(oid)[:20] if oid else '?'} | "
-        f"sell={str(sid)[:20] if sid else 'нет'}"
+        f"buy={str(oid)[:20] if oid else '?'}"
     )
 
     if tracker:
@@ -427,7 +409,6 @@ async def _process_signal(text: str, received_at: str) -> Optional[bool]:
             order_id      = str(oid),
             condition_id  = market_info.get("condition_id", ""),
             token_id      = token_id,
-            sell_order_id = str(sid) if sid else "",
         )
         try:
             import inspect
@@ -443,10 +424,6 @@ async def _process_signal(text: str, received_at: str) -> Optional[bool]:
 # ── Поиск маркета ─────────────────────────────────────────────────────────────
 
 async def _find_market(asset: str, hint_event_id: str = None):
-    """
-    1. По hint из сигнала
-    2. Ближайшие 15-минутные слоты: 0, +15, +30, -15, +45 мин
-    """
     if hint_event_id and str(hint_event_id).isdigit():
         try:
             info = trader.get_market_info(hint_event_id, asset=asset)

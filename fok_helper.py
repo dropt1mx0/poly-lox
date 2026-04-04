@@ -2,23 +2,17 @@
 # -*- coding: utf-8 -*-
 
 """
-fok_helper.py — POLY-LOX v5.7 (FIXED)
+fok_helper.py — POLY-LOX v5.9 (NO SELL)
 
-ИСПРАВЛЕНИЯ:
-  ✅ BUG 1: BUY FOK создавался через OrderArgs (limit), а не MarketOrderArgs (market).
-            Polymarket FOK BUY = MarketOrderArgs(amount=USDC). Теперь именно так.
-            Это была причина "order couldn't be fully filled" при наличии ликвидности.
-  ✅ BUG 2: SELL GTC: size округляется до 2 знаков после запятой (ограничение API).
-            maker amount для GTC/FOK sell: макс 2 decimals.
-  ✅ BUG 3: Precision: size × price округляется до 2 decimals при создании ордера.
-
-ПРАВИЛЬНАЯ ЛОГИКА:
-  BUY  FOK  → MarketOrderArgs(token_id, amount=USDC_сумма)   ← рыночный ордер в долларах
-  SELL GTC  → OrderArgs(token_id, price=0.99, size=round(shares,2))  ← лимит по shares
+ИЗМЕНЕНИЯ v5.9:
+  ✅ Убран SELL GTC @ 0.99 — клейм вручную на polymarket.com
+  ✅ Убрана константа SELL_PRICE
+  ✅ Методы place_sell_for_trade и _place_sell_limit заменены заглушками
+     для совместимости с trade_tracker и другим кодом
+  ✅ Вся логика BUY FOK сохранена без изменений
 """
 
 import logging
-import math
 import time
 from decimal import Decimal, ROUND_HALF_UP
 from dataclasses import dataclass
@@ -30,7 +24,6 @@ FOK_ATTEMPTS:       int   = 3
 FOK_SLIPPAGE_PCT          = [0.01, 0.03, 0.05]
 
 MAX_ABSOLUTE_PRICE: float = 0.97
-SELL_PRICE:         float = 0.99
 MIN_AMOUNT_USD:     float = 1.0
 MAX_PRICE_DRIFT:    float = 0.30
 
@@ -55,7 +48,7 @@ except ImportError:
 class OrderResult:
     success: bool
     order_id: Optional[str]      = None
-    sell_order_id: Optional[str] = None
+    sell_order_id: Optional[str] = None  # всегда None, оставлен для совместимости
     executed_price: float        = 0.0
     executed_amount: float       = 0.0
     executed_shares: float       = 0.0
@@ -116,16 +109,16 @@ class FOKHelper:
             drift = abs(market_price - signal_price) / signal_price
             if drift > MAX_PRICE_DRIFT:
                 msg = (
-                    f"🚫 Цена сильно ушла от сигнала: "
+                    f"Цена ушла от сигнала: "
                     f"рынок ${market_price:.4f} vs сигнал ${signal_price:.4f} "
                     f"(дрейф {drift*100:.0f}% > {MAX_PRICE_DRIFT*100:.0f}%)"
                 )
-                logger.warning(msg)
+                logger.warning(f"🚫 {msg}")
                 return OrderResult(success=False, error=msg)
 
         if max_price is not None and market_price > float(max_price):
-            msg = f"🚫 Цена ${market_price:.4f} > лимита ${max_price:.4f}"
-            logger.warning(msg)
+            msg = f"Цена ${market_price:.4f} > лимита ${max_price:.4f}"
+            logger.warning(f"🚫 {msg}")
             return OrderResult(success=False, error=msg)
 
         token_key = "yes_token_id" if is_up else "no_token_id"
@@ -133,7 +126,6 @@ class FOKHelper:
         if not token_id:
             return OrderResult(success=False, error=f"Нет token_id для {direction}")
 
-        # Расчёт ожидаемых shares (для логирования)
         expected_shares = round(amount_usd / market_price, 2)
 
         logger.info(
@@ -147,50 +139,51 @@ class FOKHelper:
         if not clob:
             return OrderResult(success=False, error="CLOB клиент недоступен")
 
-        result = self._try_fok(clob, token_id, amount_usd, market_price, tick_size)
+        # _try_fok возвращает (result, error_key)
+        result, err_key = self._try_fok(clob, token_id, amount_usd, market_price, tick_size)
+
         if not result:
-            return OrderResult(
-                success=False,
-                error=f"FOK не исполнен после {FOK_ATTEMPTS} попыток (нет ликвидности)",
-            )
+            if err_key == "auth_error":
+                error_msg = "401 Unauthorized — невалидный API ключ. Обновите POLY_KEY/SECRET/PASS в .env"
+            elif err_key == "insufficient_funds":
+                error_msg = "Недостаточно USDC на балансе"
+            elif err_key == "invalid_size":
+                error_msg = "Неверный размер ордера (слишком мал)"
+            elif err_key == "network":
+                error_msg = "Сетевая ошибка (Tor/SOCKS)"
+            else:
+                error_msg = f"FOK не исполнен после {FOK_ATTEMPTS} попыток: {err_key}"
+
+            return OrderResult(success=False, error=error_msg)
 
         result.order_mode    = "fok"
-        result.sell_order_id = None  # SELL выставит trade_tracker через 45с
+        result.sell_order_id = None  # SELL отключён — клейм вручную
 
         logger.info(
             f"✅ ⚡ [FOK]: ${result.executed_amount:.4f} → "
             f"{result.executed_shares:.2f}sh @ ~${result.executed_price:.4f} | "
-            f"SELL выставится через ~45с"
+            f"Клейм вручную на polymarket.com"
         )
         return result
 
-    # ── FOK BUY (через MarketOrderArgs — рыночный ордер в USDC) ───────────────
+    # ── FOK BUY — возвращает (OrderResult | None, error_key) ──────────────────
 
     def _try_fok(
         self, clob, token_id: str, budget: float,
         market_price: float, tick_size: float,
-    ) -> Optional[OrderResult]:
-        """
-        ПРАВИЛЬНЫЙ способ FOK BUY на Polymarket:
-          MarketOrderArgs(token_id, amount=USDC_сумма, side=BUY)
-          clob.create_market_order(args)
-          clob.post_order(signed, OrderType.FOK)
-
-        Polymarket сам рассчитает количество shares по текущему стакану.
-        НЕ нужно передавать size/price вручную.
-        """
+    ) -> Tuple[Optional[OrderResult], str]:
         fok_type = self._get_order_type("FOK")
 
+        last_err = "unknown"
+
         for attempt in range(1, FOK_ATTEMPTS + 1):
-            # Небольшое увеличение бюджета для slippage не нужно при MarketOrder —
-            # биржа сама исполняет по best available price.
-            # Но можно передать чуть больше чтобы покрыть slippage USDC-стороны.
             pct    = FOK_SLIPPAGE_PCT[attempt - 1]
-            amount = round(budget * (1 + pct), 2)  # макс 2 decimals (требование API)
+            amount = round(budget * (1 + pct), 2)
 
             signed = self._create_fok_market_order(clob, token_id, amount)
             if signed is None:
                 logger.warning(f"⚠️  FOK {attempt}/{FOK_ATTEMPTS}: не удалось создать ордер")
+                last_err = "create_failed"
                 continue
 
             logger.info(
@@ -200,7 +193,6 @@ class FOKHelper:
 
             ok, order_id, err_key = self._post_safe(clob, signed, fok_type)
             if ok:
-                # При MarketOrderArgs executed_price ≈ market_price (биржа лучше знает)
                 executed_shares = round(budget / market_price, 2)
                 return OrderResult(
                     success=True,
@@ -208,30 +200,33 @@ class FOKHelper:
                     executed_price=market_price,
                     executed_amount=budget,
                     executed_shares=executed_shares,
-                )
+                ), ""
 
+            last_err = err_key
+
+            # auth_error — сразу прекращаем, не тратим попытки
             if err_key == "auth_error":
-                return None
+                logger.error(f"❌ FOK: 401 Unauthorized — останавливаем попытки")
+                return None, "auth_error"
+
+            if err_key == "insufficient_funds":
+                logger.error(f"❌ FOK: недостаточно средств")
+                return None, "insufficient_funds"
 
             logger.warning(f"⚠️  FOK {attempt}/{FOK_ATTEMPTS}: {err_key}")
             if attempt < FOK_ATTEMPTS:
                 time.sleep(0.5)
 
-        return None
+        return None, last_err
 
     # ── Создание FOK BUY через MarketOrderArgs ────────────────────────────────
 
     def _create_fok_market_order(
         self, clob, token_id: str, amount_usdc: float
     ) -> Optional[object]:
-        """
-        ПРАВИЛЬНЫЙ способ: MarketOrderArgs с amount в USDC.
-        Polymarket сам подберёт shares по стакану.
-        amount должен иметь макс 2 знака после запятой.
-        """
         from py_clob_client.order_builder.constants import BUY
 
-        amount_usdc = round(amount_usdc, 2)  # строгое требование API
+        amount_usdc = round(amount_usdc, 2)
 
         if _MARKET_ORDER_AVAILABLE:
             try:
@@ -245,12 +240,9 @@ class FOKHelper:
             except Exception as e:
                 logger.warning(f"⚠️  MarketOrderArgs FOK BUY: {e}")
 
-        # Fallback: OrderArgs с лимитной ценой (старый способ, менее надёжен)
         if _ORDER_ARGS_AVAILABLE:
             try:
                 from py_clob_client.clob_types import OrderArgs
-                # Пробуем через limit order с агрессивной ценой
-                # size должен иметь макс 2 decimals
                 size = round(amount_usdc / MAX_ABSOLUTE_PRICE, 2)
                 args = OrderArgs(
                     token_id=token_id,
@@ -265,83 +257,22 @@ class FOKHelper:
         logger.error("❌ _create_fok_market_order: нет доступных методов создания ордера")
         return None
 
-    # ── Отложенный SELL (вызывается из trade_tracker) ─────────────────────────
+    # ── SELL отключён — заглушки для совместимости ────────────────────────────
 
     def place_sell_for_trade(
         self, token_id: str, shares: float, tick_size: float
     ) -> Optional[str]:
-        self.trader._ensure_tor()
-        clob = self.trader._get_clob_client()
-        if not clob:
-            logger.error("❌ SELL: CLOB клиент недоступен")
-            return None
-        return self._place_sell_limit(clob, token_id, shares, tick_size)
+        """SELL отключён. Клейм вручную на polymarket.com"""
+        logger.info("ℹ️  SELL отключён — клейм вручную на polymarket.com")
+        return None
 
     def _place_sell_limit(
         self, clob, token_id: str, shares: float, tick_size: float
     ) -> Optional[str]:
-        from py_clob_client.order_builder.constants import SELL
+        """SELL отключён."""
+        return None
 
-        if shares <= 0:
-            return None
-
-        try:
-            sell_price = self._snap_price(SELL_PRICE, tick_size)
-
-            # КРИТИЧНО: maker amount (size) для SELL ордера макс 2 decimals
-            sell_size = round(shares, 2)
-            if sell_size < 0.01:
-                logger.warning("⚠️  SELL: size после округления < 0.01, отменяем")
-                return None
-
-            # Проверяем: size × price должно иметь макс 2 decimals
-            taker_amount = round(sell_size * sell_price, 2)
-
-            logger.info(
-                f"🔄 Создаю SELL GTC: {sell_size:.2f}sh @ ${sell_price:.2f} "
-                f"= ${taker_amount:.2f}"
-            )
-
-            signed = None
-
-            if _ORDER_ARGS_AVAILABLE:
-                try:
-                    from py_clob_client.clob_types import OrderArgs
-                    args = OrderArgs(
-                        token_id=token_id,
-                        price=float(sell_price),
-                        size=float(sell_size),  # 2 decimals
-                        side=SELL,
-                    )
-                    signed = clob.create_order(args)
-                except Exception as e:
-                    logger.warning(f"⚠️  OrderArgs SELL: {e}")
-
-            if signed is None:
-                logger.error("❌ SELL: не удалось создать ордер")
-                return None
-
-            gtc_type = self._get_order_type("GTC")
-            resp     = clob.post_order(signed, gtc_type)
-            logger.info(f"📬 SELL ответ: {resp}")
-
-            if isinstance(resp, dict) and resp.get("success"):
-                order_id = resp.get("orderID", "")
-                if order_id and str(order_id).strip():
-                    logger.info(f"✅ SELL GTC принят: id={str(order_id)[:20]}")
-                    return order_id
-                logger.warning("⚠️  SELL: success=True но orderID пустой")
-                return None
-            else:
-                err = resp.get("errorMsg", str(resp)) if isinstance(resp, dict) else str(resp)
-                logger.warning(f"⚠️  SELL отклонён: {err[:300]}")
-                return None
-
-        except Exception as e:
-            logger.error(f"❌ _place_sell_limit: {e}", exc_info=True)
-            return None
-
-    # ── Snap price ────────────────────────────────────────────────────────────
+    # ── Snap price (оставлен для совместимости) ───────────────────────────────
 
     def _snap_price(self, price: float, tick_size: float) -> float:
         if tick_size <= 0:
@@ -420,6 +351,8 @@ class FOKHelper:
                 return False, None, "invalid_size"
             if "not enough balance" in el or "allowance" in el:
                 return False, None, "insufficient_funds"
+            if "unauthorized" in el or "invalid api key" in el or "auth" in el:
+                return False, None, "auth_error"
             return False, None, str(err_msg)[:80]
 
         if status == "unmatched":
@@ -451,7 +384,7 @@ class FOKHelper:
         except Exception:
             return name
 
-    # ── Совместимость со scalper.py ───────────────────────────────────────────
+    # ── Совместимость ─────────────────────────────────────────────────────────
 
     def _create_market_order_no_network(self, clob, token_id, amount, price, tick_size, side):
         amount = round(float(amount), 2)
